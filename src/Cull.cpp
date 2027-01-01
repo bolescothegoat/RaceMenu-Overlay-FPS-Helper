@@ -42,6 +42,7 @@ namespace Cull
 			RE::NiPointer<RE::BSGeometry>  geom;
 			RE::NiPointer<RE::BSShaderProperty> effect;  // owned so its address cannot be reused while we compare against it
 			RE::BSLightingShaderProperty*  lsp{ nullptr };
+			bool                           hiddenByUs{ false };  // only ever show again what this plugin hid: RaceMenu hides face overlays itself
 		};
 
 		struct ActorCache
@@ -52,7 +53,8 @@ namespace Cull
 			std::uint64_t             seen{ 0 };
 		};
 
-		std::unordered_map<RE::FormID, ActorCache> g_cache;  // main thread only
+		std::unordered_map<RE::FormID, ActorCache> g_cache;  // guarded by g_cacheLock
+		std::mutex                                 g_cacheLock;  // in VR, SKSE tasks were seen on other threads than the load messages
 		std::uint64_t                              g_tick{ 0 };
 
 		struct Stats
@@ -68,6 +70,15 @@ namespace Cull
 			double        scanMsMax{ 0.0 };
 			double        rescanMsTotal{ 0.0 };
 		} g_stats;
+
+		// Before forgetting a shape: leave it the way we found it
+		void Release(OverlayShape& s)
+		{
+			if (s.hiddenByUs && s.geom) {
+				s.geom->SetAppCulled(false);
+			}
+			s.hiddenByUs = false;
+		}
 
 		bool EqI(char a, char b)
 		{
@@ -125,15 +136,25 @@ namespace Cull
 		void Rescan(ActorCache& c, RE::NiAVObject* root)
 		{
 			const auto t0 = Clock::now();
+			auto old = std::move(c.shapes);
 			c.shapes.clear();
 			RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* g) {
 				if (IsOverlayName(g->name.c_str())) {
 					OverlayShape s;
 					s.geom.reset(g);
+					for (auto& o : old) {
+						if (o.geom.get() == g) {
+							s.hiddenByUs = std::exchange(o.hiddenByUs, false);
+							break;
+						}
+					}
 					c.shapes.push_back(std::move(s));
 				}
 				return RE::BSVisit::BSVisitControl::kContinue;
 			});
+			for (auto& o : old) {
+				Release(o);
+			}
 			++g_stats.rescans;
 			g_stats.rescanMsTotal += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 		}
@@ -163,11 +184,12 @@ namespace Cull
 				if (empty) {
 					if (!g->GetAppCulled()) {
 						g->SetAppCulled(true);
+						s.hiddenByUs = true;
 						++g_stats.culledNow;
 					}
 					++hidden;
-				} else if (g->GetAppCulled()) {
-					g->SetAppCulled(false);  // a real texture / alpha appeared in a slot we had hidden
+				} else if (s.hiddenByUs) {
+					Release(s);  // a real texture / alpha appeared in a slot we had hidden
 					++g_stats.shownNow;
 				}
 			}
@@ -193,6 +215,7 @@ namespace Cull
 
 		void Scan()
 		{
+			std::scoped_lock lock(g_cacheLock);
 			const auto t0 = Clock::now();
 			auto*      player = RE::PlayerCharacter::GetSingleton();
 			auto*      pl = RE::ProcessLists::GetSingleton();
@@ -224,7 +247,14 @@ namespace Cull
 				++actors;
 			}
 			for (auto it = g_cache.begin(); it != g_cache.end();) {  // forget actors that are no longer loaded
-				it = (it->second.seen != g_tick) ? g_cache.erase(it) : std::next(it);
+				if (it->second.seen != g_tick) {
+					for (auto& s : it->second.shapes) {
+						Release(s);
+					}
+					it = g_cache.erase(it);
+				} else {
+					++it;
+				}
 			}
 			++g_stats.scans;
 			g_stats.lastHiddenTotal = hidden;
@@ -295,6 +325,12 @@ namespace Cull
 
 	void Reset()
 	{
+		std::scoped_lock lock(g_cacheLock);
+		for (auto& [id, c] : g_cache) {
+			for (auto& s : c.shapes) {
+				Release(s);
+			}
+		}
 		g_cache.clear();
 		logger::info("cache cleared (load / new game)");
 	}
